@@ -1,0 +1,6 @@
+{
+  "name": "KoboClear Recon",
+  "description": "Multi-tenant automated bank reconciliation and reversal-detection engine for Nigerian Microfinance Banks (MFBs).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

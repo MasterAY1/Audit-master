@@ -1,0 +1,470 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSuperAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'dngayomide@gmail.com';
+    }
+
+    function orgExists(orgId) {
+      return exists(/databases/$(database)/documents/organizations/$(orgId));
+    }
+
+    function uploadExists(orgId, uploadId) {
+      return exists(/databases/$(database)/documents/organizations/$(orgId)/statementUploads/$(uploadId));
+    }
+
+    function isOrgOwner(orgId) {
+      return isVerifiedUser()
+        && orgExists(orgId)
+        && get(/databases/$(database)/documents/organizations/$(orgId)).data.ownerId == request.auth.uid;
+    }
+
+    function isOrgMember(orgId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/organizations/$(orgId)/members/$(request.auth.uid));
+    }
+
+    function memberRole(orgId) {
+      return get(/databases/$(database)/documents/organizations/$(orgId)/members/$(request.auth.uid)).data.role;
+    }
+
+    function isAuditorOrManager(orgId) {
+      return isSuperAdmin() || isOrgOwner(orgId) || (
+        isOrgMember(orgId) && memberRole(orgId) in ['AUDITOR', 'BRANCH_MANAGER', 'SUPER_ADMIN']
+      );
+    }
+
+    function isBranchManager(orgId) {
+      return isSuperAdmin() || isOrgOwner(orgId) || (
+        isOrgMember(orgId) && memberRole(orgId) in ['BRANCH_MANAGER', 'SUPER_ADMIN']
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'fullName', 'defaultOrgId', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'fullName', 'defaultOrgId', 'createdAt'])
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && isValidId(data.defaultOrgId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidOrganization(data) {
+      return data.keys().hasAll(['name', 'rcNumber', 'planTier', 'modeLabel', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['name', 'rcNumber', 'planTier', 'modeLabel', 'ownerId', 'createdAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && data.rcNumber is string && data.rcNumber.size() >= 2 && data.rcNumber.size() <= 40
+        && data.planTier is string && data.planTier in ['INTERNAL', 'STARTER', 'ENTERPRISE']
+        && data.modeLabel is string && data.modeLabel in ['Internal Module', 'SaaS Portal']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBranch(data, orgId) {
+      return data.keys().hasAll(['organizationId', 'name', 'code', 'createdAt'])
+        && data.keys().hasOnly(['organizationId', 'name', 'code', 'createdAt'])
+        && data.organizationId == orgId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 24
+        && data.createdAt is timestamp;
+    }
+
+    function isValidOrgMember(data, memberId) {
+      return data.keys().hasAll(['userId', 'displayName', 'branchId', 'role', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'displayName', 'branchId', 'role', 'createdAt'])
+        && data.userId == memberId
+        && isValidId(data.userId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.branchId is string && data.branchId.size() >= 1 && data.branchId.size() <= 64 && data.branchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.role is string && data.role in ['OFFICER', 'AUDITOR', 'BRANCH_MANAGER', 'SUPER_ADMIN']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReceipt(data, orgId) {
+      return data.keys().hasAll([
+          'organizationId', 'branchId', 'loggedByUserId', 'loggedByName',
+          'customerName', 'expectedAmount', 'transactionDate', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'organizationId', 'branchId', 'loggedByUserId', 'loggedByName',
+          'customerName', 'customerAccountMasked', 'paidByName', 'paymentChannel',
+          'expectedAmount', 'transactionDate', 'nipSessionId', 'referenceCode',
+          'aiExtracted', 'status', 'matchedStatementLineId', 'reversalDebitLineId',
+          'matchStage', 'aiConfidence', 'aiExplanation', 'auditNote', 'resolvedByName',
+          'resolvedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.organizationId == orgId
+        && data.branchId is string && data.branchId.size() >= 1 && data.branchId.size() <= 64 && data.branchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidId(data.loggedByUserId)
+        && data.loggedByName is string && data.loggedByName.size() >= 1 && data.loggedByName.size() <= 120
+        && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 140
+        && (!('customerAccountMasked' in data) || (data.customerAccountMasked is string && data.customerAccountMasked.size() <= 24))
+        && (!('paidByName' in data) || (data.paidByName is string && data.paidByName.size() <= 140))
+        && (!('paymentChannel' in data) || (data.paymentChannel is string && data.paymentChannel in ['BANK_TRANSFER', 'FINTECH_TRANSFER', 'CASH_DEPOSIT', 'POS_TERMINAL']))
+        && data.expectedAmount is number && data.expectedAmount > 0 && data.expectedAmount <= 1000000000
+        && data.transactionDate is string && data.transactionDate.size() == 10 && data.transactionDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && (!('nipSessionId' in data) || (data.nipSessionId is string && data.nipSessionId.size() <= 40))
+        && (!('referenceCode' in data) || (data.referenceCode is string && data.referenceCode.size() <= 64))
+        && (!('aiExtracted' in data) || data.aiExtracted is bool)
+        && data.status is string && data.status in ['PENDING', 'VERIFIED', 'REVERSED', 'UNVERIFIED', 'OVERRIDDEN', 'REJECTED']
+        && (!('matchedStatementLineId' in data) || (data.matchedStatementLineId is string && data.matchedStatementLineId.size() <= 128))
+        && (!('reversalDebitLineId' in data) || (data.reversalDebitLineId is string && data.reversalDebitLineId.size() <= 128))
+        && (!('matchStage' in data) || (data.matchStage is string && data.matchStage in ['STAGE_1_EXACT', 'STAGE_1_FUZZY', 'STAGE_2_AI', 'MANUAL']))
+        && (!('aiConfidence' in data) || (data.aiConfidence is number && data.aiConfidence >= 0 && data.aiConfidence <= 100))
+        && (!('aiExplanation' in data) || (data.aiExplanation is string && data.aiExplanation.size() <= 500))
+        && (!('auditNote' in data) || (data.auditNote is string && data.auditNote.size() <= 500))
+        && (!('resolvedByName' in data) || (data.resolvedByName is string && data.resolvedByName.size() <= 120))
+        && (!('resolvedAt' in data) || (data.resolvedAt is string && data.resolvedAt.size() <= 40))
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidStatementUpload(data, orgId) {
+      return data.keys().hasAll([
+          'organizationId', 'branchId', 'uploadedByUserId', 'uploadedByName', 'bankName',
+          'accountNumberMasked', 'periodStart', 'periodEnd', 'fileName', 'fileHash', 'rowCount', 'uploadedAt'
+        ])
+        && data.keys().hasOnly([
+          'organizationId', 'branchId', 'uploadedByUserId', 'uploadedByName', 'bankName',
+          'accountNumberMasked', 'periodStart', 'periodEnd', 'fileName', 'fileHash', 'rowCount', 'uploadedAt'
+        ])
+        && data.organizationId == orgId
+        && data.branchId is string && data.branchId.size() >= 1 && data.branchId.size() <= 64 && data.branchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uploadedByUserId == request.auth.uid
+        && data.uploadedByName is string && data.uploadedByName.size() >= 1 && data.uploadedByName.size() <= 120
+        && data.bankName is string && data.bankName.size() >= 2 && data.bankName.size() <= 40
+        && data.accountNumberMasked is string && data.accountNumberMasked.size() >= 4 && data.accountNumberMasked.size() <= 24
+        && data.periodStart is string && data.periodStart.size() == 10 && data.periodStart.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.periodEnd is string && data.periodEnd.size() == 10 && data.periodEnd.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.fileHash is string && data.fileHash.size() >= 8 && data.fileHash.size() <= 128
+        && data.rowCount is int && data.rowCount >= 0 && data.rowCount <= 50000
+        && data.uploadedAt is timestamp;
+    }
+
+    function isValidStatementLine(data, orgId) {
+      return data.keys().hasAll([
+          'organizationId', 'statementUploadId', 'bankName', 'txDate', 'narration',
+          'debit', 'credit', 'isReversal', 'claimStatus', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'organizationId', 'statementUploadId', 'bankName', 'paymentChannel', 'txDate', 'txTime', 'valueDate', 'narration',
+          'normalizedNarration', 'debit', 'credit', 'runningBalance', 'extractedSessionId', 'extractedReference',
+          'isReversal', 'reversalOfLineId', 'claimStatus', 'claimedByReceiptId', 'createdAt'
+        ])
+        && data.organizationId == orgId
+        && isValidId(data.statementUploadId)
+        && data.bankName is string && data.bankName.size() >= 2 && data.bankName.size() <= 40
+        && (!('paymentChannel' in data) || (data.paymentChannel is string && data.paymentChannel in ['BANK_TRANSFER', 'FINTECH_TRANSFER', 'CASH_DEPOSIT', 'POS_TERMINAL']))
+        && data.txDate is string && data.txDate.size() == 10 && data.txDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && (!('txTime' in data) || (data.txTime is string && data.txTime.size() <= 24))
+        && (!('valueDate' in data) || (data.valueDate is string && data.valueDate.size() == 10 && data.valueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')))
+        && data.narration is string && data.narration.size() >= 1 && data.narration.size() <= 500
+        && (!('normalizedNarration' in data) || (data.normalizedNarration is string && data.normalizedNarration.size() <= 500))
+        && data.debit is number && data.debit >= 0
+        && data.credit is number && data.credit >= 0
+        && (!('runningBalance' in data) || data.runningBalance is number)
+        && (!('extractedSessionId' in data) || (data.extractedSessionId is string && data.extractedSessionId.size() <= 40))
+        && (!('extractedReference' in data) || (data.extractedReference is string && data.extractedReference.size() <= 64))
+        && data.isReversal is bool
+        && (!('reversalOfLineId' in data) || (data.reversalOfLineId is string && data.reversalOfLineId.size() <= 128))
+        && data.claimStatus is string && data.claimStatus in ['UNCLAIMED', 'CLAIMED', 'REVERSED', 'IGNORED']
+        && (!('claimedByReceiptId' in data) || (data.claimedByReceiptId is string && data.claimedByReceiptId.size() <= 128))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReconciliationRun(data, orgId) {
+      return data.keys().hasAll([
+          'organizationId', 'statementUploadId', 'branchId', 'runByUserId', 'runByName',
+          'periodStart', 'periodEnd', 'totalReceipts', 'verifiedCount', 'reversedCount',
+          'unverifiedCount', 'unclaimedCreditsCount', 'stage1ClearedCount', 'stage2ProcessedCount',
+          'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'organizationId', 'statementUploadId', 'branchId', 'runByUserId', 'runByName',
+          'periodStart', 'periodEnd', 'totalReceipts', 'verifiedCount', 'reversedCount',
+          'unverifiedCount', 'unclaimedCreditsCount', 'stage1ClearedCount', 'stage2ProcessedCount',
+          'aiConfidenceAvg', 'status', 'signedOffByUserId', 'signedOffByName', 'signedOffAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.organizationId == orgId
+        && isValidId(data.statementUploadId)
+        && data.branchId is string && data.branchId.size() >= 1 && data.branchId.size() <= 64 && data.branchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidId(data.runByUserId)
+        && data.runByName is string && data.runByName.size() >= 1 && data.runByName.size() <= 120
+        && data.periodStart is string && data.periodStart.size() == 10 && data.periodStart.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.periodEnd is string && data.periodEnd.size() == 10 && data.periodEnd.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.totalReceipts is int && data.totalReceipts >= 0
+        && data.verifiedCount is int && data.verifiedCount >= 0
+        && data.reversedCount is int && data.reversedCount >= 0
+        && data.unverifiedCount is int && data.unverifiedCount >= 0
+        && data.unclaimedCreditsCount is int && data.unclaimedCreditsCount >= 0
+        && data.stage1ClearedCount is int && data.stage1ClearedCount >= 0
+        && data.stage2ProcessedCount is int && data.stage2ProcessedCount >= 0
+        && (!('aiConfidenceAvg' in data) || (data.aiConfidenceAvg is number && data.aiConfidenceAvg >= 0 && data.aiConfidenceAvg <= 100))
+        && data.status is string && data.status in ['PROCESSING', 'COMPLETED', 'SIGNED_OFF']
+        && (!('signedOffByUserId' in data) || (data.signedOffByUserId is string && data.signedOffByUserId.size() <= 128))
+        && (!('signedOffByName' in data) || (data.signedOffByName is string && data.signedOffByName.size() <= 120))
+        && (!('signedOffAt' in data) || (data.signedOffAt is string && data.signedOffAt.size() <= 40))
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidAuditLog(data, orgId) {
+      return data.keys().hasAll([
+          'organizationId', 'actorUserId', 'actorName', 'actorRole',
+          'entityType', 'entityId', 'action', 'reasonNote', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'organizationId', 'actorUserId', 'actorName', 'actorRole',
+          'entityType', 'entityId', 'action', 'reasonNote', 'createdAt'
+        ])
+        && data.organizationId == orgId
+        && data.actorUserId == request.auth.uid
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && data.actorRole is string && data.actorRole in ['OFFICER', 'AUDITOR', 'BRANCH_MANAGER', 'SUPER_ADMIN', 'ENGINE']
+        && data.entityType is string && data.entityType in ['RECEIPT', 'STATEMENT_LINE', 'RUN']
+        && isValidId(data.entityId)
+        && data.action is string && data.action in [
+          'AI_MATCHED', 'FLAGGED_REVERSAL', 'MANUAL_OVERRIDE', 'CONFIRM_REVERSAL',
+          'REJECT_CLAIM', 'DUPLICATE_BLOCKED', 'MANAGER_SIGNOFF', 'RECEIPT_LOGGED'
+        ]
+        && data.reasonNote is string && data.reasonNote.size() >= 1 && data.reasonNote.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Private User Profiles (PII Strictly Isolated to Owner)
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'defaultOrgId']);
+      allow delete: if false;
+    }
+
+    // Multi-Tenant Organizations
+    match /organizations/{orgId} {
+      allow get: if isVerifiedUser() && isValidId(orgId) && (isOrgMember(orgId) || existing().ownerId == request.auth.uid || isSuperAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isSuperAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(orgId)
+        && isValidOrganization(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(orgId)
+        && isValidOrganization(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && (existing().ownerId == request.auth.uid || isSuperAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'rcNumber', 'planTier', 'modeLabel']);
+      allow delete: if isVerifiedUser()
+        && isValidId(orgId)
+        && (existing().ownerId == request.auth.uid || isSuperAdmin());
+
+      // Tenant Operational Branches
+      match /branches/{branchId} {
+        allow get: if isVerifiedUser() && isValidId(orgId) && isValidId(branchId) && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin());
+        allow list: if isVerifiedUser() && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin()) && resource.data.organizationId == orgId;
+        allow create: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(branchId)
+          && isValidBranch(incoming(), orgId)
+          && incoming().createdAt == request.time
+          && (isOrgOwner(orgId) || isBranchManager(orgId));
+        allow update: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(branchId)
+          && isValidBranch(incoming(), orgId)
+          && incoming().organizationId == existing().organizationId
+          && incoming().createdAt == existing().createdAt
+          && (isOrgOwner(orgId) || isBranchManager(orgId))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code']);
+        allow delete: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(branchId)
+          && (isOrgOwner(orgId) || isBranchManager(orgId));
+      }
+
+      // Tenant RBAC Members
+      match /members/{memberId} {
+        allow get: if isVerifiedUser() && isValidId(orgId) && isValidId(memberId) && (request.auth.uid == memberId || isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin());
+        allow list: if isVerifiedUser() && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin()) && resource.data.userId is string;
+        allow create: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(memberId)
+          && isValidOrgMember(incoming(), memberId)
+          && incoming().createdAt == request.time
+          && (isOrgOwner(orgId) || isSuperAdmin());
+        allow update: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(memberId)
+          && isValidOrgMember(incoming(), memberId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && (isOrgOwner(orgId) || isSuperAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'branchId', 'displayName']);
+        allow delete: if isVerifiedUser() && isValidId(orgId) && isValidId(memberId) && (isOrgOwner(orgId) || isSuperAdmin());
+      }
+
+      // Daily Customer Transfer Receipts
+      match /receipts/{receiptId} {
+        allow get: if isVerifiedUser() && isValidId(orgId) && isValidId(receiptId) && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin());
+        allow list: if isVerifiedUser() && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin()) && resource.data.organizationId == orgId;
+        allow create: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(receiptId)
+          && isValidReceipt(incoming(), orgId)
+          && incoming().loggedByUserId == request.auth.uid
+          && incoming().createdAt == request.time
+          && orgExists(orgId)
+          && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin());
+        allow update: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(receiptId)
+          && isValidReceipt(incoming(), orgId)
+          && incoming().organizationId == existing().organizationId
+          && incoming().loggedByUserId == existing().loggedByUserId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isSuperAdmin() ||
+            (isAuditorOrManager(orgId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'matchedStatementLineId', 'reversalDebitLineId', 'matchStage',
+              'aiConfidence', 'aiExplanation', 'auditNote', 'resolvedByName', 'resolvedAt', 'updatedAt'
+            ]))
+          );
+        allow delete: if false;
+      }
+
+      // Statement Uploads
+      match /statementUploads/{uploadId} {
+        allow get: if isVerifiedUser() && isValidId(orgId) && isValidId(uploadId) && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin());
+        allow list: if isVerifiedUser() && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin()) && resource.data.organizationId == orgId;
+        allow create: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(uploadId)
+          && isValidStatementUpload(incoming(), orgId)
+          && incoming().uploadedAt == request.time
+          && orgExists(orgId)
+          && isAuditorOrManager(orgId);
+        allow update, delete: if false;
+      }
+
+      // Parsed Statement Lines
+      match /statementLines/{lineId} {
+        allow get: if isVerifiedUser() && isValidId(orgId) && isValidId(lineId) && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin());
+        allow list: if isVerifiedUser() && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin()) && resource.data.organizationId == orgId;
+        allow create: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(lineId)
+          && isValidStatementLine(incoming(), orgId)
+          && incoming().createdAt == request.time
+          && uploadExists(orgId, incoming().statementUploadId)
+          && isAuditorOrManager(orgId);
+        allow update: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(lineId)
+          && isValidStatementLine(incoming(), orgId)
+          && incoming().organizationId == existing().organizationId
+          && incoming().statementUploadId == existing().statementUploadId
+          && incoming().createdAt == existing().createdAt
+          && (
+            isSuperAdmin() ||
+            (isAuditorOrManager(orgId) && incoming().diff(existing()).affectedKeys().hasOnly(['claimStatus', 'claimedByReceiptId', 'isReversal', 'reversalOfLineId']))
+          );
+        allow delete: if false;
+      }
+
+      // Reconciliation Runs (Terminal State Lock on SIGNED_OFF)
+      match /reconciliationRuns/{runId} {
+        allow get: if isVerifiedUser() && isValidId(orgId) && isValidId(runId) && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin());
+        allow list: if isVerifiedUser() && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin()) && resource.data.organizationId == orgId;
+        allow create: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(runId)
+          && isValidReconciliationRun(incoming(), orgId)
+          && incoming().runByUserId == request.auth.uid
+          && incoming().createdAt == request.time
+          && uploadExists(orgId, incoming().statementUploadId)
+          && isAuditorOrManager(orgId);
+        allow update: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(runId)
+          && isValidReconciliationRun(incoming(), orgId)
+          && incoming().organizationId == existing().organizationId
+          && incoming().statementUploadId == existing().statementUploadId
+          && incoming().runByUserId == existing().runByUserId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isSuperAdmin() ||
+            (
+              existing().status != 'SIGNED_OFF'
+              && (
+                (isAuditorOrManager(orgId) && incoming().status != 'SIGNED_OFF' && incoming().diff(existing()).affectedKeys().hasOnly(['verifiedCount', 'reversedCount', 'unverifiedCount', 'unclaimedCreditsCount', 'stage1ClearedCount', 'stage2ProcessedCount', 'aiConfidenceAvg', 'status', 'updatedAt'])) ||
+                (isBranchManager(orgId) && incoming().status == 'SIGNED_OFF' && incoming().signedOffByUserId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'signedOffByUserId', 'signedOffByName', 'signedOffAt', 'updatedAt']))
+              )
+            )
+          );
+        allow delete: if false;
+      }
+
+      // Append-Only Immutable Audit Logs
+      match /auditLogs/{logId} {
+        allow get: if isVerifiedUser() && isValidId(orgId) && isValidId(logId) && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin());
+        allow list: if isVerifiedUser() && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin()) && resource.data.organizationId == orgId;
+        allow create: if isVerifiedUser()
+          && isValidId(orgId)
+          && isValidId(logId)
+          && isValidAuditLog(incoming(), orgId)
+          && incoming().createdAt == request.time
+          && orgExists(orgId)
+          && (isOrgMember(orgId) || isOrgOwner(orgId) || isSuperAdmin());
+        allow update, delete: if false;
+      }
+    }
+  }
+}

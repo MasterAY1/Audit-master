@@ -1,0 +1,215 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile isolated to owner.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "defaultOrgId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "fullName", "defaultOrgId", "createdAt"]
+    },
+    "Organization": {
+      "title": "Organization",
+      "description": "Multi-tenant Nigerian Microfinance Bank organization.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "rcNumber": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "planTier": { "type": "string", "enum": ["INTERNAL", "STARTER", "ENTERPRISE"] },
+        "modeLabel": { "type": "string", "enum": ["Internal Module", "SaaS Portal"] },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "rcNumber", "planTier", "modeLabel", "ownerId", "createdAt"]
+    },
+    "Branch": {
+      "title": "Branch",
+      "description": "Physical or operational branch belonging to an MFB organization.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "code": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "name", "code", "createdAt"]
+    },
+    "OrgMember": {
+      "title": "OrgMember",
+      "description": "Role-based member assignment inside an MFB tenant.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "branchId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["OFFICER", "AUDITOR", "BRANCH_MANAGER", "SUPER_ADMIN"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "branchId", "role", "createdAt"]
+    },
+    "DailyReceipt": {
+      "title": "DailyReceipt",
+      "description": "Customer transfer receipt logged by an MFB officer.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "branchId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "loggedByUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "loggedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "customerAccountMasked": { "type": "string", "maxLength": 24 },
+        "paidByName": { "type": "string", "maxLength": 140 },
+        "expectedAmount": { "type": "number" },
+        "transactionDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "nipSessionId": { "type": "string", "maxLength": 40 },
+        "aiExtracted": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["PENDING", "VERIFIED", "REVERSED", "UNVERIFIED", "OVERRIDDEN", "REJECTED"] },
+        "matchedStatementLineId": { "type": "string", "maxLength": 128 },
+        "reversalDebitLineId": { "type": "string", "maxLength": 128 },
+        "matchStage": { "type": "string", "enum": ["STAGE_1_EXACT", "STAGE_1_FUZZY", "STAGE_2_AI", "MANUAL"] },
+        "aiConfidence": { "type": "number" },
+        "aiExplanation": { "type": "string", "maxLength": 500 },
+        "auditNote": { "type": "string", "maxLength": 500 },
+        "resolvedByName": { "type": "string", "maxLength": 120 },
+        "resolvedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "branchId", "loggedByUserId", "loggedByName", "customerName", "expectedAmount", "transactionDate", "status", "createdAt"]
+    },
+    "StatementUpload": {
+      "title": "StatementUpload",
+      "description": "Uploaded bank statement batch metadata.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "branchId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uploadedByUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uploadedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "bankName": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "accountNumberMasked": { "type": "string", "minLength": 4, "maxLength": 24 },
+        "periodStart": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "periodEnd": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "fileHash": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "rowCount": { "type": "integer" },
+        "uploadedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "branchId", "uploadedByUserId", "uploadedByName", "bankName", "accountNumberMasked", "periodStart", "periodEnd", "fileName", "fileHash", "rowCount", "uploadedAt"]
+    },
+    "StatementLine": {
+      "title": "StatementLine",
+      "description": "Normalized parsed bank statement transaction row.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "statementUploadId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bankName": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "txDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "txTime": { "type": "string", "maxLength": 24 },
+        "valueDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "narration": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "normalizedNarration": { "type": "string", "maxLength": 500 },
+        "debit": { "type": "number" },
+        "credit": { "type": "number" },
+        "runningBalance": { "type": "number" },
+        "extractedSessionId": { "type": "string", "maxLength": 40 },
+        "isReversal": { "type": "boolean" },
+        "reversalOfLineId": { "type": "string", "maxLength": 128 },
+        "claimStatus": { "type": "string", "enum": ["UNCLAIMED", "CLAIMED", "REVERSED", "IGNORED"] },
+        "claimedByReceiptId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "statementUploadId", "bankName", "txDate", "narration", "debit", "credit", "isReversal", "claimStatus", "createdAt"]
+    },
+    "ReconciliationRun": {
+      "title": "ReconciliationRun",
+      "description": "Two-stage reconciliation summary and Branch Manager sign-off lock.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "statementUploadId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "branchId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "runByUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "runByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "periodStart": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "periodEnd": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "totalReceipts": { "type": "integer" },
+        "verifiedCount": { "type": "integer" },
+        "reversedCount": { "type": "integer" },
+        "unverifiedCount": { "type": "integer" },
+        "unclaimedCreditsCount": { "type": "integer" },
+        "stage1ClearedCount": { "type": "integer" },
+        "stage2ProcessedCount": { "type": "integer" },
+        "aiConfidenceAvg": { "type": "number" },
+        "status": { "type": "string", "enum": ["PROCESSING", "COMPLETED", "SIGNED_OFF"] },
+        "signedOffByUserId": { "type": "string", "maxLength": 128 },
+        "signedOffByName": { "type": "string", "maxLength": 120 },
+        "signedOffAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "statementUploadId", "branchId", "runByUserId", "runByName", "periodStart", "periodEnd", "totalReceipts", "verifiedCount", "reversedCount", "unverifiedCount", "unclaimedCreditsCount", "stage1ClearedCount", "stage2ProcessedCount", "status", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only immutable audit trail for compliance and human oversight.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actorRole": { "type": "string", "enum": ["OFFICER", "AUDITOR", "BRANCH_MANAGER", "SUPER_ADMIN", "ENGINE"] },
+        "entityType": { "type": "string", "enum": ["RECEIPT", "STATEMENT_LINE", "RUN"] },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "enum": ["AI_MATCHED", "FLAGGED_REVERSAL", "MANUAL_OVERRIDE", "CONFIRM_REVERSAL", "REJECT_CLAIM", "DUPLICATE_BLOCKED", "MANAGER_SIGNOFF", "RECEIPT_LOGGED"] },
+        "reasonNote": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "actorUserId", "actorName", "actorRole", "entityType", "entityId", "action", "reasonNote", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profile strictly isolated to owner."
+    },
+    "/organizations/{orgId}": {
+      "schema": { "$ref": "#/entities/Organization" },
+      "description": "MFB Tenant root document."
+    },
+    "/organizations/{orgId}/branches/{branchId}": {
+      "schema": { "$ref": "#/entities/Branch" },
+      "description": "Operational branches belonging to an MFB tenant."
+    },
+    "/organizations/{orgId}/members/{userId}": {
+      "schema": { "$ref": "#/entities/OrgMember" },
+      "description": "Tenant RBAC membership records."
+    },
+    "/organizations/{orgId}/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/DailyReceipt" },
+      "description": "Daily customer transfer receipts scoped to tenant."
+    },
+    "/organizations/{orgId}/statementUploads/{uploadId}": {
+      "schema": { "$ref": "#/entities/StatementUpload" },
+      "description": "Uploaded bank statements scoped to tenant."
+    },
+    "/organizations/{orgId}/statementLines/{lineId}": {
+      "schema": { "$ref": "#/entities/StatementLine" },
+      "description": "Parsed bank statement rows scoped to tenant."
+    },
+    "/organizations/{orgId}/reconciliationRuns/{runId}": {
+      "schema": { "$ref": "#/entities/ReconciliationRun" },
+      "description": "Reconciliation run metrics and Branch Manager sign-off records."
+    },
+    "/organizations/{orgId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only immutable audit log scoped to tenant."
+    }
+  }
+}
