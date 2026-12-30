@@ -11,14 +11,20 @@ import {
   parsePlainTextStatement,
   parseTellerClientRows,
   tokenizeForAI,
+  verifyStatementRunningBalance,
+  isBankChargeNarration,
 } from './parser';
 import {
   applyStage2Verdicts,
+  buildChunkedStage2Payloads,
   checkDuplicateClaim,
   computeAuditStats,
+  computeDailyVarianceSummary,
+  computeTellerTieOuts,
   runStage1Reconciliation,
 } from './matcher';
-import type { DailyReceipt } from '../types/recon';
+import { sanitizeSpreadsheetCell } from '../utils/exportAudit';
+import type { DailyReceipt, StatementLine } from '../types/recon';
 
 test('parses Nigerian Naira formats and date formats cleanly', () => {
   assert.equal(parseNairaAmount('₦15,500.00'), 15500);
@@ -443,4 +449,457 @@ test('detects all 4 Nigerian payment channels, extracts POS RRN / Cash Slip refs
   assert.equal(dupRef.isDuplicate, true);
   assert.equal(dupRef.existingCustomerName, 'Grace Danjuma');
 });
+
+test('verifyStatementRunningBalance validates ASC, DESC, and tampered statement rows in integer kobo', () => {
+  const mkLine = (
+    id: string,
+    txDate: string,
+    debit: number,
+    credit: number,
+    runningBalance: number,
+    narration = 'TX'
+  ): StatementLine => ({
+    id,
+    organizationId: 'org_math',
+    statementUploadId: 'upl_m',
+    bankName: 'GTBANK',
+    txDate,
+    valueDate: txDate,
+    narration,
+    normalizedNarration: narration.toLowerCase(),
+    debit,
+    credit,
+    runningBalance,
+    isReversal: false,
+    claimStatus: 'UNCLAIMED',
+  });
+
+  // Balanced ASC: 100k -> +25k = 125k -> -50 = 124950 -> -10k = 114950
+  const ascCheck = verifyStatementRunningBalance([
+    mkLine('l1', '2026-12-01', 0, 25000, 125000),
+    mkLine('l2', '2026-12-01', 50, 0, 124950),
+    mkLine('l3', '2026-12-02', 10000, 0, 114950),
+  ]);
+  assert.equal(ascCheck.order, 'ASC');
+  assert.equal(ascCheck.isBalanced, true);
+  assert.equal(ascCheck.brokenRowsCount, 0);
+  assert.equal(ascCheck.openingBalance, 100000);
+  assert.equal(ascCheck.closingBalance, 114950);
+
+  // Balanced DESC (newest first)
+  const descCheck = verifyStatementRunningBalance([
+    mkLine('l3', '2026-12-02', 10000, 0, 114950),
+    mkLine('l2', '2026-12-01', 50, 0, 124950),
+    mkLine('l1', '2026-12-01', 0, 25000, 125000),
+  ]);
+  assert.equal(descCheck.order, 'DESC');
+  assert.equal(descCheck.isBalanced, true);
+  assert.equal(descCheck.brokenRowsCount, 0);
+
+  // Broken middle row (actual balance tampered by 5000 NGN)
+  const tamperedCheck = verifyStatementRunningBalance([
+    mkLine('l1', '2026-12-01', 0, 25000, 125000),
+    mkLine('l2', '2026-12-01', 50, 0, 119950, 'TAMPERED ROW'),
+    mkLine('l3', '2026-12-02', 10000, 0, 109950),
+  ]);
+  assert.equal(tamperedCheck.isBalanced, false);
+  assert.equal(tamperedCheck.brokenRowsCount, 1);
+  assert.equal(tamperedCheck.anomalies[0].lineId, 'l2');
+  assert.equal(tamperedCheck.anomalies[0].variance, -5000);
+});
+
+test('two-way Stage 1 matches deposits and withdrawals, buckets bank charges, and flags unexplained debits', () => {
+  assert.equal(isBankChargeNarration('FGN EMTL STAMP DUTY LEVY'), true);
+  assert.equal(isBankChargeNarration('SMS ALERT CHARGE DEC 2026'), true);
+  assert.equal(isBankChargeNarration('RVSL/NIP CHARGEBACK'), false);
+
+  const csv = [
+    'ZENITH BANK PLC',
+    'Trans Date,Value Date,Narration,Debit,Credit,Balance',
+    '14-Dec-2026,14-Dec-2026,"NIP/CR/ADA OKAFOR 000013261214010000000000000001",0,"25,000.00","125,000.00"',
+    '14-Dec-2026,14-Dec-2026,"NIP/DR/BOLA BELLO LOAN DISB 000013261214020000000000000002","40,000.00",0,"85,000.00"',
+    '14-Dec-2026,14-Dec-2026,"EMTL STAMP DUTY LEVY","50.00",0,"84,950.00"',
+    '14-Dec-2026,14-Dec-2026,"UNAUTHORIZED TRANSFER TO STRANGER","12,000.00",0,"72,950.00"',
+  ].join('\n');
+
+  const parsed = parseCsvStatement(csv, {
+    organizationId: 'org_2way',
+    statementUploadId: 'upl_2way',
+  });
+  assert.equal(parsed.mathCheck?.isBalanced, true);
+
+  const receipts: DailyReceipt[] = [
+    {
+      id: 'dep_1',
+      organizationId: 'org_2way',
+      branchId: 'br_1',
+      loggedByUserId: 'u1',
+      loggedByName: 'CO Musa',
+      customerName: 'Ada Okafor',
+      direction: 'DEPOSIT',
+      expectedAmount: 25000,
+      transactionDate: '2026-12-14',
+      nipSessionId: '000013261214010000000000000001',
+      status: 'PENDING',
+      createdAt: '2026-12-14T09:00:00Z',
+    },
+    {
+      id: 'wdr_1',
+      organizationId: 'org_2way',
+      branchId: 'br_1',
+      loggedByUserId: 'u1',
+      loggedByName: 'BM',
+      customerName: 'Bola Bello',
+      direction: 'WITHDRAWAL',
+      expectedAmount: 40000,
+      transactionDate: '2026-12-14',
+      nipSessionId: '000013261214020000000000000002',
+      status: 'PENDING',
+      createdAt: '2026-12-14T10:00:00Z',
+    },
+  ];
+
+  const stage1 = runStage1Reconciliation(receipts, parsed.lines);
+  assert.equal(stage1.receipts.find((r) => r.id === 'dep_1')?.status, 'VERIFIED');
+  assert.equal(stage1.receipts.find((r) => r.id === 'wdr_1')?.status, 'VERIFIED');
+  assert.equal(stage1.lines[1].claimStatus, 'CLAIMED_DEBIT');
+  assert.equal(stage1.lines[2].claimStatus, 'BANK_CHARGE');
+  assert.equal(stage1.lines[3].claimStatus, 'UNEXPLAINED_DEBIT');
+
+  const stats = computeAuditStats(stage1.receipts, stage1.lines);
+  assert.equal(stats.verifiedWithdrawalsCount, 1);
+  assert.equal(stats.verifiedWithdrawalsValue, 40000);
+  assert.equal(stats.bankChargesCount, 1);
+  assert.equal(stats.bankChargesValue, 50);
+  assert.equal(stats.unexplainedDebitsCount, 1);
+  assert.equal(stats.unexplainedDebitsValue, 12000);
+
+  const summary = computeDailyVarianceSummary(stage1.receipts, stage1.lines);
+  assert.equal(summary.length, 1);
+  assert.equal(summary[0].bankCharges, 50);
+  assert.equal(summary[0].unexplainedDebitsCount, 1);
+  assert.equal(summary[0].isDayBalanced, false);
+});
+
+test('computeTellerTieOuts verifies itemized client transfers + cash deposit slips against app total', () => {
+  const mkRec = (
+    id: string,
+    amount: number,
+    channel: DailyReceipt['paymentChannel'],
+    category?: string
+  ): DailyReceipt => ({
+    id,
+    organizationId: 'org_t',
+    branchId: 'br_1',
+    loggedByUserId: 'co1',
+    loggedByName: 'CO Musa',
+    customerName: `Client ${id}`,
+    paymentChannel: channel,
+    category,
+    expectedAmount: amount,
+    transactionDate: '2026-12-14',
+    status: 'PENDING',
+    createdAt: '2026-12-14T16:00:00Z',
+  });
+
+  const tieOuts = computeTellerTieOuts([
+    {
+      officerName: 'CO Musa',
+      date: '2026-12-14',
+      declaredAppDepositTotal: 75000,
+      items: [
+        mkRec('t1', 15000, 'BANK_TRANSFER'),
+        mkRec('t2', 10000, 'FINTECH_TRANSFER'),
+        mkRec('c1', 50000, 'CASH_DEPOSIT', 'CASH_DEPOSIT_SLIP'),
+      ],
+    },
+    {
+      officerName: 'CO Kemi',
+      date: '2026-12-14',
+      declaredAppDepositTotal: 60000,
+      items: [
+        mkRec('t3', 20000, 'BANK_TRANSFER'),
+        mkRec('c2', 35000, 'CASH_DEPOSIT', 'CASH_DEPOSIT_SLIP'),
+      ],
+    },
+  ]);
+
+  assert.equal(tieOuts[0].isBalanced, true);
+  assert.equal(tieOuts[0].transfersTotal, 25000);
+  assert.equal(tieOuts[0].cashSlipsTotal, 50000);
+  assert.equal(tieOuts[0].variance, 0);
+
+  assert.equal(tieOuts[1].isBalanced, false);
+  assert.equal(tieOuts[1].itemizedTotal, 55000);
+  assert.equal(tieOuts[1].variance, -5000);
+});
+
+test('computeDailyVarianceSummary distinguishes a balanced day from a day with missing deposits', () => {
+  const mkLine = (id: string, txDate: string, credit: number): StatementLine => ({
+    id,
+    organizationId: 'org_dv',
+    statementUploadId: 'upl_dv',
+    bankName: 'GTBANK',
+    txDate,
+    valueDate: txDate,
+    narration: 'DEP',
+    normalizedNarration: 'dep',
+    debit: 0,
+    credit,
+    runningBalance: credit,
+    isReversal: false,
+    claimStatus: 'CLAIMED',
+  });
+  const mkRec = (id: string, date: string, amt: number, status: DailyReceipt['status']): DailyReceipt => ({
+    id,
+    organizationId: 'org_dv',
+    branchId: 'br_1',
+    loggedByUserId: 'u1',
+    loggedByName: 'CO',
+    customerName: 'Test',
+    expectedAmount: amt,
+    transactionDate: date,
+    status,
+    createdAt: `${date}T10:00:00Z`,
+  });
+
+  const summary = computeDailyVarianceSummary(
+    [mkRec('r1', '2026-12-10', 20000, 'VERIFIED'), mkRec('r2', '2026-12-11', 15000, 'UNVERIFIED')],
+    [mkLine('l1', '2026-12-10', 20000)]
+  );
+
+  assert.equal(summary[0].date, '2026-12-10');
+  assert.equal(summary[0].isDayBalanced, true);
+  assert.equal(summary[1].date, '2026-12-11');
+  assert.equal(summary[1].isDayBalanced, false);
+  assert.equal(summary[1].depositVariance, -15000);
+  assert.equal(summary[1].unverifiedCount, 1);
+});
+
+test('buildChunkedStage2Payloads splits >25 unmatched receipts with +-3-day windowing and PII redaction', () => {
+  const unmatchedReceipts: DailyReceipt[] = Array.from({ length: 30 }, (_, idx) => ({
+    id: `rec_u_${idx}`,
+    organizationId: 'org_c',
+    branchId: 'br_1',
+    loggedByUserId: 'u1',
+    loggedByName: 'CO',
+    customerName: `Client ${idx}`,
+    expectedAmount: 10000 + idx,
+    transactionDate: idx < 15 ? '2026-12-01' : '2026-12-20',
+    nipSessionId: `00001326120109421800049182${String(idx).padStart(4, '0')}`,
+    status: 'UNVERIFIED',
+    createdAt: '2026-12-01T10:00:00Z',
+  }));
+
+  const lines: StatementLine[] = [
+    {
+      id: 'ln_near_early',
+      organizationId: 'org_c',
+      statementUploadId: 'upl_c',
+      bankName: 'GTBANK',
+      txDate: '2026-12-02',
+      valueDate: '2026-12-02',
+      narration: 'NIP FROM 08031234567 ACCT 0123456789',
+      normalizedNarration: 'nip from',
+      debit: 0,
+      credit: 10000,
+      runningBalance: 10000,
+      isReversal: false,
+      claimStatus: 'UNCLAIMED',
+    },
+    {
+      id: 'ln_near_late',
+      organizationId: 'org_c',
+      statementUploadId: 'upl_c',
+      bankName: 'GTBANK',
+      txDate: '2026-12-21',
+      valueDate: '2026-12-21',
+      narration: 'NIP LATE DEPOSIT',
+      normalizedNarration: 'nip late deposit',
+      debit: 0,
+      credit: 10025,
+      runningBalance: 20025,
+      isReversal: false,
+      claimStatus: 'UNCLAIMED',
+    },
+  ];
+
+  const batches = buildChunkedStage2Payloads(
+    {
+      receipts: unmatchedReceipts,
+      lines,
+      stage1ClearedIds: [],
+      unmatchedReceiptIds: unmatchedReceipts.map((r) => r.id),
+      unclaimedCreditLineIds: lines.map((l) => l.id),
+    },
+    { batchSize: 15, dayWindow: 3 }
+  );
+
+  assert.equal(batches.length, 2);
+  assert.equal(batches[0].candidateCredits.length, 1);
+  assert.equal(batches[0].candidateCredits[0].lineId, 'ln_near_early');
+  assert.equal(
+    batches[0].candidateCredits[0].tokenizedNarration.includes('08031234567'),
+    false
+  );
+  assert.equal(batches[1].candidateCredits.length, 1);
+  assert.equal(batches[1].candidateCredits[0].lineId, 'ln_near_late');
+});
+
+test('applyStage2Verdicts gates low confidence to NEEDS_REVIEW and blocks duplicate claims on both deposits and withdrawals', () => {
+  const stage1 = {
+    receipts: [
+      {
+        id: 'dep_hi',
+        organizationId: 'org_g',
+        branchId: 'br_1',
+        loggedByUserId: 'u1',
+        loggedByName: 'CO',
+        customerName: 'A',
+        direction: 'DEPOSIT' as const,
+        expectedAmount: 5000,
+        transactionDate: '2026-12-14',
+        status: 'UNVERIFIED' as const,
+        createdAt: '2026-12-14T09:00:00Z',
+      },
+      {
+        id: 'dep_dup',
+        organizationId: 'org_g',
+        branchId: 'br_1',
+        loggedByUserId: 'u1',
+        loggedByName: 'CO',
+        customerName: 'B',
+        direction: 'DEPOSIT' as const,
+        expectedAmount: 5000,
+        transactionDate: '2026-12-14',
+        status: 'UNVERIFIED' as const,
+        createdAt: '2026-12-14T09:00:00Z',
+      },
+      {
+        id: 'wdr_low',
+        organizationId: 'org_g',
+        branchId: 'br_1',
+        loggedByUserId: 'u1',
+        loggedByName: 'BM',
+        customerName: 'C',
+        direction: 'WITHDRAWAL' as const,
+        expectedAmount: 8000,
+        transactionDate: '2026-12-14',
+        status: 'UNVERIFIED' as const,
+        createdAt: '2026-12-14T09:00:00Z',
+      },
+      {
+        id: 'wdr_dup',
+        organizationId: 'org_g',
+        branchId: 'br_1',
+        loggedByUserId: 'u1',
+        loggedByName: 'BM',
+        customerName: 'D',
+        direction: 'WITHDRAWAL' as const,
+        expectedAmount: 8000,
+        transactionDate: '2026-12-14',
+        status: 'UNVERIFIED' as const,
+        createdAt: '2026-12-14T09:00:00Z',
+      },
+    ],
+    lines: [
+      {
+        id: 'cr_1',
+        organizationId: 'org_g',
+        statementUploadId: 'upl_g',
+        bankName: 'GTBANK' as const,
+        txDate: '2026-12-14',
+        valueDate: '2026-12-14',
+        narration: 'CR 1',
+        normalizedNarration: 'cr 1',
+        debit: 0,
+        credit: 5000,
+        runningBalance: 5000,
+        isReversal: false,
+        claimStatus: 'UNCLAIMED' as const,
+      },
+      {
+        id: 'dr_1',
+        organizationId: 'org_g',
+        statementUploadId: 'upl_g',
+        bankName: 'GTBANK' as const,
+        txDate: '2026-12-14',
+        valueDate: '2026-12-14',
+        narration: 'DR DISB',
+        normalizedNarration: 'dr disb',
+        debit: 8000,
+        credit: 0,
+        runningBalance: 2000,
+        isReversal: false,
+        claimStatus: 'UNEXPLAINED_DEBIT' as const,
+      },
+    ],
+    stage1ClearedIds: [],
+    unmatchedReceiptIds: ['dep_hi', 'dep_dup', 'wdr_low', 'wdr_dup'],
+    unclaimedCreditLineIds: ['cr_1'],
+  };
+
+  const merged = applyStage2Verdicts(
+    stage1,
+    [
+      {
+        receiptId: 'dep_hi',
+        direction: 'DEPOSIT',
+        verdict: 'VERIFIED',
+        matchedCreditLineId: 'cr_1',
+        reversalDebitLineId: null,
+        confidence: 90,
+        explanation: 'High confidence deposit',
+      },
+      {
+        receiptId: 'dep_dup',
+        direction: 'DEPOSIT',
+        verdict: 'VERIFIED',
+        matchedCreditLineId: 'cr_1',
+        reversalDebitLineId: null,
+        confidence: 95,
+        explanation: 'Duplicate credit attempt',
+      },
+      {
+        receiptId: 'wdr_low',
+        direction: 'WITHDRAWAL',
+        verdict: 'VERIFIED',
+        matchedCreditLineId: null,
+        matchedLineId: 'dr_1',
+        reversalDebitLineId: null,
+        confidence: 72,
+        explanation: 'Tentative withdrawal match',
+      },
+      {
+        receiptId: 'wdr_dup',
+        direction: 'WITHDRAWAL',
+        verdict: 'VERIFIED',
+        matchedCreditLineId: null,
+        matchedLineId: 'dr_1',
+        reversalDebitLineId: null,
+        confidence: 96,
+        explanation: 'Duplicate debit attempt',
+      },
+    ],
+    { minAutoVerifyConfidence: 85 }
+  );
+
+  assert.equal(merged.receipts.find((r) => r.id === 'dep_hi')?.status, 'VERIFIED');
+  assert.equal(merged.receipts.find((r) => r.id === 'dep_dup')?.status, 'UNVERIFIED');
+  assert.ok(merged.receipts.find((r) => r.id === 'dep_dup')?.aiExplanation?.includes('Blocked potential duplicate claim'));
+  assert.equal(merged.receipts.find((r) => r.id === 'wdr_low')?.status, 'NEEDS_REVIEW');
+  assert.equal(merged.receipts.find((r) => r.id === 'wdr_dup')?.status, 'UNVERIFIED');
+  assert.equal(merged.lines.find((l) => l.id === 'dr_1')?.claimStatus, 'CLAIMED_DEBIT');
+});
+
+test('sanitizeSpreadsheetCell escapes dangerous Excel formula prefixes while leaving normal text intact', () => {
+  assert.equal(sanitizeSpreadsheetCell('=SUM(A1:A10)'), "'=SUM(A1:A10)");
+  assert.equal(sanitizeSpreadsheetCell('+12345'), "'+12345");
+  assert.equal(sanitizeSpreadsheetCell('-12345'), "'-12345");
+  assert.equal(sanitizeSpreadsheetCell('@cmd|calc'), "'@cmd|calc");
+  assert.equal(sanitizeSpreadsheetCell('\tsecret'), "'\tsecret");
+  assert.equal(sanitizeSpreadsheetCell('Ada Okafor'), 'Ada Okafor');
+  assert.equal(sanitizeSpreadsheetCell(25000), 25000);
+});
+
 

@@ -27,23 +27,21 @@ import {
   type PaymentChannel,
   type PlanTier,
   type ReconciliationRun,
-  type Stage2Verdict,
   type StatementLine,
   type StatementUpload,
   type UserRole,
 } from './types/recon';
 import {
-  applyStage2Verdicts,
-  buildTokenizedStage2Payload,
   checkDuplicateClaim,
   computeAuditStats,
+  daysBetween,
   runStage1Reconciliation,
 } from './engine/matcher';
 import type {
   ParsedStatementResult,
   ParsedTellerClientRow,
 } from './engine/parser';
-import { postApiJson } from './utils/apiClient';
+import { getApiJson, postApiJson } from './utils/apiClient';
 import {
   auth,
   deleteOrganizationFromFirestore,
@@ -768,12 +766,38 @@ function AppWorkspace() {
       uploadedAt: new Date().toISOString(),
     };
 
-    const tenantReceipts = receipts.filter((r) => r.organizationId === activeOrg.id);
-    const otherReceipts = receipts.filter((r) => r.organizationId !== activeOrg.id);
-    const otherLines = statementLines.filter((l) => l.organizationId !== activeOrg.id);
+    const bankAccountKey = (params.accountNumberMasked || params.parsed.detectedBank).trim();
+    const taggedLines: StatementLine[] = params.parsed.lines.map((l) => ({
+      ...l,
+      bankAccountKey: l.bankAccountKey || bankAccountKey,
+    }));
 
-    // Reset non-locked receipts to PENDING before fresh reconciliation
-    const resetReceipts: DailyReceipt[] = tenantReceipts.map((r) =>
+    const hasPeriodBounds = Boolean(params.parsed.periodStart && params.parsed.periodEnd);
+    const isInScopeReceipt = (r: DailyReceipt) => {
+      if (r.organizationId !== activeOrg.id) return false;
+      if (selectedBranchId !== 'ALL' && r.branchId !== selectedBranchId) return false;
+      if (r.bankAccountKey && r.bankAccountKey !== bankAccountKey) return false;
+      if (hasPeriodBounds && r.transactionDate) {
+        const afterStart = daysBetween(params.parsed.periodStart, r.transactionDate);
+        const beforeEnd = daysBetween(r.transactionDate, params.parsed.periodEnd);
+        if (afterStart < -2 || beforeEnd < -2) return false;
+      }
+      return true;
+    };
+
+    const scopedReceipts = receipts.filter(isInScopeReceipt);
+    const scopedIds = new Set(scopedReceipts.map((r) => r.id));
+    const untouchedReceipts = receipts.filter((r) => !scopedIds.has(r.id));
+
+    const isSameBankBucket = (l: StatementLine) =>
+      l.organizationId === activeOrg.id &&
+      (l.bankAccountKey
+        ? l.bankAccountKey === bankAccountKey
+        : l.bankName === params.parsed.detectedBank);
+    const preservedLines = statementLines.filter((l) => !isSameBankBucket(l));
+
+    // Reset only non-locked in-scope receipts to PENDING before fresh reconciliation
+    const resetReceipts: DailyReceipt[] = scopedReceipts.map((r) =>
       r.status === 'OVERRIDDEN' || r.status === 'REJECTED'
         ? r
         : {
@@ -784,32 +808,76 @@ function AppWorkspace() {
           }
     );
 
-    // Stage 1: Deterministic Exact & Fast Fuzzy + Silent Reversal Scanner ($0 AI cost)
-    const stage1 = runStage1Reconciliation(resetReceipts, params.parsed.lines);
-    let finalReceipts = stage1.receipts;
-    let finalLines = stage1.lines;
+    let finalReceipts: DailyReceipt[];
+    let finalLines: StatementLine[];
+    let stage1ClearedCount = 0;
+    let stage2ProcessedCount = 0;
     let aiError: string | undefined;
 
-    // Stage 2: Call Gemini Flash API ONLY on remaining unmatched receipts (PII-tokenized)
-    if (stage1.unmatchedReceiptIds.length > 0) {
-      try {
-        const tokenizedPayload = buildTokenizedStage2Payload(stage1);
-        const data = await postApiJson<{ verdicts?: Stage2Verdict[] }>(
-          '/api/v1/reconcile/stage2',
-          tokenizedPayload
-        );
-        const verdicts: Stage2Verdict[] = Array.isArray(data.verdicts)
-          ? data.verdicts
-          : [];
-        const merged = applyStage2Verdicts(stage1, verdicts);
-        finalReceipts = merged.receipts;
-        finalLines = merged.lines;
-      } catch (err: unknown) {
-        aiError =
-          err instanceof Error
-            ? err.message
-            : 'Stage 2 AI service temporarily unavailable.';
+    try {
+      const queued = await postApiJson<{
+        jobId: string;
+        status: string;
+      }>(
+        '/api/v1/audit/reconcile',
+        {
+          organizationId: activeOrg.id,
+          branchId: targetBranchId,
+          bankFormat: params.parsed.detectedBank,
+          bankAccountKey,
+          statementUploadId: uploadId,
+          statementLines: taggedLines,
+          receipts: resetReceipts,
+          useAi: true,
+        },
+        { timeoutMs: 60_000 }
+      );
+
+      type JobPollResponse = {
+        status: 'queued' | 'processing' | 'completed' | 'failed';
+        error?: string | null;
+        aiWarning?: string | null;
+        result?: {
+          receipts: DailyReceipt[];
+          statementLines: StatementLine[];
+          stage1ClearedCount: number;
+          stage2ProcessedCount: number;
+          aiWarning?: string | null;
+        } | null;
+      };
+
+      const deadline = Date.now() + 5 * 60_000;
+      let job: JobPollResponse | null = null;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 600));
+        job = await getApiJson<JobPollResponse>(`/api/v1/audit/jobs/${queued.jobId}`, {
+          timeoutMs: 30_000,
+        });
+        if (job.status === 'completed' || job.status === 'failed') break;
       }
+
+      if (!job || job.status !== 'completed' || !job.result) {
+        throw new Error(
+          job?.error || 'Reconciliation job did not complete before timeout.'
+        );
+      }
+
+      finalReceipts = job.result.receipts;
+      finalLines = job.result.statementLines;
+      stage1ClearedCount = job.result.stage1ClearedCount;
+      stage2ProcessedCount = job.result.stage2ProcessedCount;
+      aiError = job.result.aiWarning ?? job.aiWarning ?? undefined;
+    } catch (err: unknown) {
+      // Graceful offline/local Stage 1 fallback so upload still succeeds
+      const stage1 = runStage1Reconciliation(resetReceipts, taggedLines);
+      finalReceipts = stage1.receipts;
+      finalLines = stage1.lines;
+      stage1ClearedCount = stage1.stage1ClearedIds.length;
+      stage2ProcessedCount = stage1.unmatchedReceiptIds.length;
+      aiError =
+        err instanceof Error
+          ? err.message
+          : 'Reconciliation API unavailable — ran local Stage 1 matching only.';
     }
 
     const updatedStats = computeAuditStats(finalReceipts, finalLines);
@@ -839,8 +907,8 @@ function AppWorkspace() {
       reversedCount: updatedStats.reversedCount,
       unverifiedCount: updatedStats.unverifiedCount,
       unclaimedCreditsCount: updatedStats.unclaimedCount,
-      stage1ClearedCount: stage1.stage1ClearedIds.length,
-      stage2ProcessedCount: stage1.unmatchedReceiptIds.length,
+      stage1ClearedCount,
+      stage2ProcessedCount,
       aiConfidenceAvg: computedAvgConfidence,
       status: 'COMPLETED',
       signedOffByName: null,
@@ -849,8 +917,8 @@ function AppWorkspace() {
     };
 
     setStatementUploads((prev) => [newUpload, ...prev]);
-    setReceipts([...finalReceipts, ...otherReceipts]);
-    setStatementLines([...finalLines, ...otherLines]);
+    setReceipts([...finalReceipts, ...untouchedReceipts]);
+    setStatementLines([...finalLines, ...preservedLines]);
     setRuns((prev) => [
       newRun,
       ...prev.filter((r) => r.organizationId !== activeOrg.id),
@@ -874,12 +942,12 @@ function AppWorkspace() {
       entityType: 'RUN',
       entityId: newRun.id,
       action: 'AI_MATCHED',
-      reasonNote: `Reconciled ${params.fileName}: Stage 1 cleared ${stage1.stage1ClearedIds.length}, Stage 2 evaluated ${stage1.unmatchedReceiptIds.length}, flagged ${updatedStats.reversedCount} reversals.`,
+      reasonNote: `Reconciled ${params.fileName}: Stage 1 cleared ${stage1ClearedCount}, Stage 2 evaluated ${stage2ProcessedCount}, flagged ${updatedStats.reversedCount} reversals.`,
     });
 
     return {
-      stage1Cleared: stage1.stage1ClearedIds.length,
-      stage2Processed: stage1.unmatchedReceiptIds.length,
+      stage1Cleared: stage1ClearedCount,
+      stage2Processed: stage2ProcessedCount,
       reversedCount: updatedStats.reversedCount,
       aiError,
     };

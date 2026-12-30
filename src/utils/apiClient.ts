@@ -1,10 +1,21 @@
-/**
- * Safely parses JSON from an API response with a strict request timeout and optional
- * user cancellation signal, converting HTML/proxy error pages into clear Error messages.
- */
-export async function postApiJson<T>(
+function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(extra ?? {}),
+  };
+  const apiKey = (
+    import.meta as { env?: Record<string, string | undefined> }
+  ).env?.VITE_AUDIT_API_KEY?.trim();
+  if (apiKey) {
+    headers['X-API-Key'] = apiKey;
+  }
+  return headers;
+}
+
+async function requestApiJson<T>(
+  method: 'GET' | 'POST',
   url: string,
-  body: unknown,
+  body?: unknown,
   options?: { timeoutMs?: number; signal?: AbortSignal }
 ): Promise<T> {
   const timeoutMs = options?.timeoutMs ?? 45_000;
@@ -32,12 +43,11 @@ export async function postApiJson<T>(
   let resp: Response;
   try {
     resp = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify(body),
+      method,
+      headers: buildAuthHeaders(
+        method === 'POST' ? { 'Content-Type': 'application/json' } : undefined
+      ),
+      ...(method === 'POST' ? { body: JSON.stringify(body) } : {}),
       signal: controller.signal,
     });
   } catch (err: unknown) {
@@ -101,7 +111,7 @@ export async function postApiJson<T>(
         ? errObj.error.trim()
         : `Server request failed (HTTP ${resp.status}).`;
 
-    // Unwrap nested Gemini JSON error payloads cleanly if present
+    // Unwrap nested JSON error payloads cleanly if present
     if (msg.startsWith('{') && msg.includes('"message"')) {
       try {
         const inner = JSON.parse(msg) as { error?: { message?: string }; message?: string };
@@ -114,4 +124,27 @@ export async function postApiJson<T>(
   }
 
   return parsed as T;
+}
+
+/**
+ * Safely parses JSON from a POST API response with a strict request timeout, optional
+ * X-API-Key header (VITE_AUDIT_API_KEY), and user cancellation signal.
+ */
+export async function postApiJson<T>(
+  url: string,
+  body: unknown,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<T> {
+  return requestApiJson<T>('POST', url, body, options);
+}
+
+/**
+ * Safely parses JSON from a GET API response with a strict request timeout, optional
+ * X-API-Key header (VITE_AUDIT_API_KEY), and user cancellation signal.
+ */
+export async function getApiJson<T>(
+  url: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<T> {
+  return requestApiJson<T>('GET', url, undefined, options);
 }

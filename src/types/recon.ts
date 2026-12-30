@@ -2,15 +2,25 @@ export type PlanTier = 'INTERNAL' | 'STARTER' | 'ENTERPRISE';
 
 export type UserRole = 'OFFICER' | 'AUDITOR' | 'BRANCH_MANAGER' | 'SUPER_ADMIN';
 
+export type TransactionDirection = 'DEPOSIT' | 'WITHDRAWAL';
+
 export type ReceiptStatus =
   | 'PENDING'
   | 'VERIFIED'
+  | 'NEEDS_REVIEW'
   | 'REVERSED'
   | 'UNVERIFIED'
   | 'OVERRIDDEN'
   | 'REJECTED';
 
-export type ClaimStatus = 'UNCLAIMED' | 'CLAIMED' | 'REVERSED' | 'IGNORED';
+export type ClaimStatus =
+  | 'UNCLAIMED'
+  | 'CLAIMED'
+  | 'CLAIMED_DEBIT'
+  | 'BANK_CHARGE'
+  | 'UNEXPLAINED_DEBIT'
+  | 'REVERSED'
+  | 'IGNORED';
 
 export type RunStatus = 'PROCESSING' | 'COMPLETED' | 'SIGNED_OFF';
 
@@ -73,6 +83,10 @@ export interface DailyReceipt {
   customerAccountMasked?: string;
   paidByName?: string;
   paymentChannel?: PaymentChannel;
+  direction?: TransactionDirection;
+  bankAccountKey?: string;
+  officerName?: string;
+  category?: string;
   expectedAmount: number;
   transactionDate: string; // YYYY-MM-DD
   nipSessionId?: string;
@@ -123,6 +137,8 @@ export interface StatementLine {
   runningBalance: number;
   extractedSessionId?: string;
   extractedReference?: string; // POS RRN/TID or Cash Teller Slip reference
+  bankAccountKey?: string;
+  isBankCharge?: boolean;
   isReversal: boolean;
   reversalOfLineId?: string | null;
   claimStatus: ClaimStatus;
@@ -167,8 +183,10 @@ export interface AuditLogEntry {
 
 export interface Stage2Verdict {
   receiptId: string;
+  direction?: TransactionDirection;
   verdict: 'VERIFIED' | 'REVERSED' | 'UNVERIFIED';
   matchedCreditLineId: string | null;
+  matchedLineId?: string | null;
   reversalDebitLineId: string | null;
   confidence: number;
   explanation: string;
@@ -198,4 +216,80 @@ export interface AuditBucketStats {
   unverifiedValue: number;
   unclaimedCount: number;
   unclaimedValue: number;
+  verifiedWithdrawalsCount?: number;
+  verifiedWithdrawalsValue?: number;
+  unverifiedWithdrawalsCount?: number;
+  unverifiedWithdrawalsValue?: number;
+  needsReviewCount?: number;
+  needsReviewValue?: number;
+  bankChargesCount?: number;
+  bankChargesValue?: number;
+  unexplainedDebitsCount?: number;
+  unexplainedDebitsValue?: number;
+}
+
+export interface StatementMathAnomaly {
+  lineId: string;
+  txDate: string;
+  prevBalance: number;
+  credit: number;
+  debit: number;
+  expectedBalance: number;
+  actualBalance: number;
+  variance: number;
+  narration: string;
+}
+
+export interface StatementMathCheck {
+  checkedRows: number;
+  brokenRowsCount: number;
+  isBalanced: boolean;
+  order: 'ASC' | 'DESC' | 'UNKNOWN';
+  openingBalance: number | null;
+  closingBalance: number | null;
+  totalCredits: number;
+  totalDebits: number;
+  expectedClosingBalance: number | null;
+  overallVariance: number;
+  anomalies: StatementMathAnomaly[];
+}
+
+export interface DailyTellerDeclaration {
+  officerName: string;
+  branchId?: string;
+  bankAccountKey?: string;
+  date: string;
+  declaredAppDepositTotal: number;
+  items: DailyReceipt[];
+}
+
+export interface TellerTieOutResult {
+  officerName: string;
+  branchId?: string;
+  bankAccountKey?: string;
+  date: string;
+  declaredAppDepositTotal: number;
+  transfersTotal: number;
+  cashSlipsTotal: number;
+  itemizedTotal: number;
+  variance: number;
+  isBalanced: boolean;
+  itemCount: number;
+}
+
+export interface DailyVarianceSummary {
+  date: string;
+  bookDeposits: number;
+  bankCredits: number;
+  depositVariance: number;
+  bookWithdrawals: number;
+  bankDebits: number;
+  bankCharges: number;
+  withdrawalVariance: number;
+  reversedCount: number;
+  unverifiedCount: number;
+  needsReviewCount: number;
+  unexplainedDebitsCount: number;
+  unclaimedCreditsCount: number;
+  isDayBalanced: boolean;
 }
