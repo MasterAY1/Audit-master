@@ -71,6 +71,13 @@ function StatusLabel({ status }: { status: DailyReceipt['status'] }) {
           Reversed
         </span>
       );
+    case 'NEEDS_REVIEW':
+      return (
+        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200 rounded whitespace-nowrap">
+          <Clock className="w-3.5 h-3.5 shrink-0" />
+          Needs Review
+        </span>
+      );
     case 'REJECTED':
       return (
         <span className="inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-medium bg-slate-100 text-slate-700 border border-slate-300 rounded whitespace-nowrap">
@@ -151,6 +158,7 @@ export const AuditCommandCenter: React.FC<AuditCommandCenterProps> = ({
       if (
         activeTab === 'UNVERIFIED' &&
         r.status !== 'UNVERIFIED' &&
+        r.status !== 'NEEDS_REVIEW' &&
         r.status !== 'PENDING'
       ) {
         return false;
@@ -830,6 +838,11 @@ export const AuditCommandCenter: React.FC<AuditCommandCenterProps> = ({
                           <span className="text-[13px] font-medium text-slate-900">
                             {r.customerName}
                           </span>
+                          {r.direction === 'WITHDRAWAL' && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium bg-rose-50 text-rose-700 border border-rose-200 rounded whitespace-nowrap">
+                              Withdrawal
+                            </span>
+                          )}
                           <ChannelTag channel={effectiveChannel} />
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">
@@ -856,6 +869,8 @@ export const AuditCommandCenter: React.FC<AuditCommandCenterProps> = ({
                             ? `${matched.bankName} · ${matched.txDate}${
                                 r.aiConfidence ? ` · ${r.aiConfidence}% match` : ''
                               }`
+                            : r.direction === 'WITHDRAWAL'
+                            ? 'No matched bank debit'
                             : 'No matched bank credit'}
                         </div>
                       </td>

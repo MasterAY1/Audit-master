@@ -238,7 +238,7 @@ export const StatementIngestionView: React.FC<StatementIngestionViewProps> = ({
         if (extracted && extracted.hasSelectableText) {
           setParseStatus('Analyzing non-standard PDF layout with AI...');
           aiPayload = {
-            extractedText: extracted.plainText.slice(0, 56_000),
+            extractedText: extracted.plainText.slice(0, 350_000),
             bankFormat,
           };
         } else {
@@ -262,7 +262,7 @@ export const StatementIngestionView: React.FC<StatementIngestionViewProps> = ({
         const data = await postApiJson<PdfAiResponse>(
           '/api/v1/statements/parse-pdf',
           aiPayload,
-          { timeoutMs: 55_000, signal: controller.signal }
+          { timeoutMs: 180_000, signal: controller.signal }
         );
         const tabular: string[][] = [
           ['Trans Date', 'Value Date', 'Narration', 'Debit', 'Credit', 'Balance'],

@@ -1,4 +1,11 @@
-import type { BankFormat, PaymentChannel, StatementLine } from '../types/recon';
+import type {
+  BankFormat,
+  PaymentChannel,
+  StatementLine,
+  StatementMathAnomaly,
+  StatementMathCheck,
+  TransactionDirection,
+} from '../types/recon';
 
 const MONTH_MAP: Record<string, string> = {
   jan: '01',
@@ -28,6 +35,27 @@ const REVERSAL_KEYWORDS = [
   /\bdispense\s+error/i,
   /\bnip[-_\s]?rev/i,
   /\bchargeback\b/i,
+];
+
+const BANK_CHARGE_KEYWORDS = [
+  /\bemtl\b/i,
+  /\belectronic\s+money\s+transfer\s+levy\b/i,
+  /\bstamp\s+duty\b/i,
+  /\bsms\s+(?:alert|charge|fee|levy)\b/i,
+  /\baccount\s+maintenance\b/i,
+  /\bamf\b/i,
+  /\bcard\s+maintenance\b/i,
+  /\bmaintenance\s+fee\b/i,
+  /\bnip\s+(?:fee|charge|commission|comm)\b/i,
+  /\btransfer\s+(?:fee|charge|commission|comm)\b/i,
+  /\bcommission\s+on\s+turnover\b/i,
+  /\bcot\b/i,
+  /\bvat\s+on\b/i,
+  /\bbank\s+charge(?:s)?\b/i,
+  /\bcharges?\s+on\b/i,
+  /\bcomm(?:ission)?\s+chg\b/i,
+  /\b(?:e-?token|hardware\s+token|cheque\s+book)\s+(?:fee|charge)\b/i,
+  /\bfgn\s+stamp\s+duty\b/i,
 ];
 
 /**
@@ -228,6 +256,15 @@ export function hasReversalKeyword(narration: string): boolean {
 }
 
 /**
+ * Checks whether a bank debit narration represents a routine Nigerian bank fee, levy, or charge
+ * (EMTL, stamp duty, SMS alert, transfer fee, AMF, VAT on charge, COT).
+ */
+export function isBankChargeNarration(narration: string): boolean {
+  if (!narration || hasReversalKeyword(narration)) return false;
+  return BANK_CHARGE_KEYWORDS.some((rx) => rx.test(narration));
+}
+
+/**
  * CBN / NDPC 2027 AI Privacy Tokenizer:
  * Strips raw 10-digit NUBAN account numbers, 11-digit BVNs/phones, and emails before calling external LLMs.
  * Preserves 30-digit NIP Session IDs as opaque short tokens for reference pairing.
@@ -313,6 +350,153 @@ export interface ParsedStatementResult {
   periodEnd: string;
   fileHash: string;
   lines: StatementLine[];
+  mathCheck?: StatementMathCheck;
+}
+
+function toKoboInt(n: number): number {
+  return Math.round((Number.isFinite(n) ? n : 0) * 100);
+}
+
+function fromKoboInt(k: number): number {
+  return Math.round(k) / 100;
+}
+
+function evaluateContinuity(
+  orderedLines: StatementLine[],
+  explicitOpeningKobo: number | null
+): {
+  checkedRows: number;
+  anomalies: StatementMathAnomaly[];
+  openingKobo: number | null;
+  closingKobo: number | null;
+} {
+  const anomalies: StatementMathAnomaly[] = [];
+  if (orderedLines.length === 0) {
+    return { checkedRows: 0, anomalies, openingKobo: explicitOpeningKobo, closingKobo: null };
+  }
+
+  let prevBalKobo: number | null = explicitOpeningKobo;
+  let openingKobo: number | null = explicitOpeningKobo;
+  let closingKobo: number | null = null;
+  let checkedRows = 0;
+
+  for (const line of orderedLines) {
+    const creditKobo = toKoboInt(line.credit);
+    const debitKobo = toKoboInt(line.debit);
+    const currBalKobo = toKoboInt(line.runningBalance);
+
+    if (prevBalKobo === null) {
+      openingKobo = currBalKobo - creditKobo + debitKobo;
+    } else {
+      const expectedKobo = prevBalKobo + creditKobo - debitKobo;
+      const diffKobo = currBalKobo - expectedKobo;
+      checkedRows += 1;
+      if (Math.abs(diffKobo) > 2) {
+        anomalies.push({
+          lineId: line.id,
+          txDate: line.txDate,
+          prevBalance: fromKoboInt(prevBalKobo),
+          credit: fromKoboInt(creditKobo),
+          debit: fromKoboInt(debitKobo),
+          expectedBalance: fromKoboInt(expectedKobo),
+          actualBalance: fromKoboInt(currBalKobo),
+          variance: fromKoboInt(diffKobo),
+          narration: line.narration,
+        });
+      }
+    }
+
+    prevBalKobo = currBalKobo;
+    closingKobo = currBalKobo;
+  }
+
+  return { checkedRows, anomalies, openingKobo, closingKobo };
+}
+
+/**
+ * Verifies bank statement running-balance continuity and overall Opening + Credits - Debits = Closing
+ * using integer kobo math (tolerance <= 2 kobo). Detects ascending vs descending statement order.
+ */
+export function verifyStatementRunningBalance(
+  lines: StatementLine[],
+  explicitOpeningBalance?: number | null
+): StatementMathCheck {
+  const totalCreditsKobo = lines.reduce((sum, l) => sum + toKoboInt(l.credit), 0);
+  const totalDebitsKobo = lines.reduce((sum, l) => sum + toKoboInt(l.debit), 0);
+
+  const linesWithBal = lines.filter(
+    (l) => typeof l.runningBalance === 'number' && Number.isFinite(l.runningBalance) && l.runningBalance > 0
+  );
+
+  if (linesWithBal.length === 0) {
+    return {
+      checkedRows: 0,
+      brokenRowsCount: 0,
+      isBalanced: true,
+      order: 'UNKNOWN',
+      openingBalance:
+        explicitOpeningBalance !== null && explicitOpeningBalance !== undefined && explicitOpeningBalance > 0
+          ? fromKoboInt(toKoboInt(explicitOpeningBalance))
+          : null,
+      closingBalance: null,
+      totalCredits: fromKoboInt(totalCreditsKobo),
+      totalDebits: fromKoboInt(totalDebitsKobo),
+      expectedClosingBalance: null,
+      overallVariance: 0,
+      anomalies: [],
+    };
+  }
+
+  const explicitOpeningKobo =
+    explicitOpeningBalance !== null && explicitOpeningBalance !== undefined && explicitOpeningBalance > 0
+      ? toKoboInt(explicitOpeningBalance)
+      : null;
+
+  const firstDate = linesWithBal[0].txDate;
+  const lastDate = linesWithBal[linesWithBal.length - 1].txDate;
+  const ascEval = evaluateContinuity(linesWithBal, explicitOpeningKobo);
+  const descEval = evaluateContinuity([...linesWithBal].reverse(), explicitOpeningKobo);
+
+  let order: 'ASC' | 'DESC';
+  let chosen = ascEval;
+  if (firstDate && lastDate && firstDate !== lastDate) {
+    if (firstDate > lastDate) {
+      order = 'DESC';
+      chosen = descEval;
+    } else {
+      order = 'ASC';
+      chosen = ascEval;
+    }
+  } else if (descEval.anomalies.length < ascEval.anomalies.length) {
+    order = 'DESC';
+    chosen = descEval;
+  } else {
+    order = 'ASC';
+    chosen = ascEval;
+  }
+
+  const openingKobo = chosen.openingKobo;
+  const closingKobo = chosen.closingKobo;
+  const expectedClosingKobo =
+    openingKobo !== null ? openingKobo + totalCreditsKobo - totalDebitsKobo : null;
+  const overallVarianceKobo =
+    expectedClosingKobo !== null && closingKobo !== null
+      ? closingKobo - expectedClosingKobo
+      : 0;
+
+  return {
+    checkedRows: chosen.checkedRows,
+    brokenRowsCount: chosen.anomalies.length,
+    isBalanced: chosen.anomalies.length === 0 && Math.abs(overallVarianceKobo) <= 2,
+    order,
+    openingBalance: openingKobo !== null ? fromKoboInt(openingKobo) : null,
+    closingBalance: closingKobo !== null ? fromKoboInt(closingKobo) : null,
+    totalCredits: fromKoboInt(totalCreditsKobo),
+    totalDebits: fromKoboInt(totalDebitsKobo),
+    expectedClosingBalance: expectedClosingKobo !== null ? fromKoboInt(expectedClosingKobo) : null,
+    overallVariance: fromKoboInt(overallVarianceKobo),
+    anomalies: chosen.anomalies,
+  };
 }
 
 /**
@@ -343,8 +527,20 @@ export function normalizeTabularRows(
   let colBalance = 4;
   let colAmount = -1;
   let colType = -1;
+  let explicitOpeningBalance: number | null = null;
 
   for (let i = 0; i < Math.min(rows.length, 20); i++) {
+    const joinedRow = rows[i].map((c) => String(c ?? '')).join(' ');
+    if (explicitOpeningBalance === null && /opening\s+balance/i.test(joinedRow)) {
+      for (let c = rows[i].length - 1; c >= 0; c--) {
+        const val = parseNairaAmount(rows[i][c]);
+        if (val > 0) {
+          explicitOpeningBalance = val;
+          break;
+        }
+      }
+    }
+
     const lower = rows[i].map((c) => String(c ?? '').toLowerCase().trim());
     const hasDate = lower.some((c) => c.includes('date'));
     const hasDesc = lower.some(
@@ -399,6 +595,13 @@ export function normalizeTabularRows(
     const row = rows[i];
     if (!row || row.length < 3) continue;
 
+    const joinedRow = row.map((c) => String(c ?? '')).join(' ');
+    if (explicitOpeningBalance === null && /opening\s+balance/i.test(joinedRow)) {
+      const balVal = colBalance >= 0 ? parseNairaAmount(row[colBalance]) : 0;
+      if (balVal > 0) explicitOpeningBalance = balVal;
+      continue;
+    }
+
     const rawDate = row[colDate] ?? '';
     const { date: txDate, time: txTime } = normalizeDate(rawDate);
     if (!txDate) continue; // skip footer/total/blank rows
@@ -432,6 +635,7 @@ export function normalizeTabularRows(
     const extractedReference = extractChannelReference(narration);
     const paymentChannel = detectPaymentChannel(narration, detectedBank);
     const isReversal = debit > 0 && hasReversalKeyword(narration);
+    const isBankCharge = debit > 0 && !isReversal && isBankChargeNarration(narration);
 
     lines.push({
       id: `${options.statementUploadId}_ln_${String(lines.length + 1).padStart(4, '0')}`,
@@ -449,9 +653,10 @@ export function normalizeTabularRows(
       runningBalance,
       extractedSessionId,
       extractedReference,
+      isBankCharge,
       isReversal,
       reversalOfLineId: null,
-      claimStatus: isReversal ? 'REVERSED' : credit > 0 ? 'UNCLAIMED' : 'IGNORED',
+      claimStatus: isReversal ? 'REVERSED' : isBankCharge ? 'BANK_CHARGE' : 'UNCLAIMED',
       claimedByReceiptId: null,
     });
   }
@@ -466,6 +671,7 @@ export function normalizeTabularRows(
     periodEnd,
     fileHash: computeFileHash(options.rawFingerprintSource ?? joinedSample + lines.length),
     lines,
+    mathCheck: verifyStatementRunningBalance(lines, explicitOpeningBalance),
   };
 }
 
@@ -899,6 +1105,7 @@ export function parsePdfPositionedRows(
     const extractedReference = extractChannelReference(narration);
     const paymentChannel = detectPaymentChannel(narration, detectedBank);
     const isReversal = debit > 0 && hasReversalKeyword(narration);
+    const isBankCharge = debit > 0 && !isReversal && isBankChargeNarration(narration);
 
     lines.push({
       id: `${options.statementUploadId}_ln_${String(lines.length + 1).padStart(4, '0')}`,
@@ -916,9 +1123,10 @@ export function parsePdfPositionedRows(
       runningBalance,
       extractedSessionId,
       extractedReference,
+      isBankCharge,
       isReversal,
       reversalOfLineId: null,
-      claimStatus: isReversal ? 'REVERSED' : credit > 0 ? 'UNCLAIMED' : 'IGNORED',
+      claimStatus: isReversal ? 'REVERSED' : isBankCharge ? 'BANK_CHARGE' : 'UNCLAIMED',
       claimedByReceiptId: null,
     });
   }
@@ -933,6 +1141,7 @@ export function parsePdfPositionedRows(
     periodEnd,
     fileHash: computeFileHash(options.rawFingerprintSource ?? joinedSample + lines.length),
     lines,
+    mathCheck: verifyStatementRunningBalance(lines, openingBalance),
   };
 }
 
@@ -962,11 +1171,18 @@ export function parsePlainTextStatement(
 
   const lines: StatementLine[] = [];
   let prevBalance: number | null = null;
+  let explicitOpeningBalance: number | null = null;
 
   for (const rowText of rawLines) {
     if (/opening\s+balance/i.test(rowText)) {
       const m = Array.from(rowText.matchAll(EMBEDDED_MONEY_REGEX));
-      if (m.length > 0) prevBalance = parseNairaAmount(m[m.length - 1][0]);
+      if (m.length > 0) {
+        const val = parseNairaAmount(m[m.length - 1][0]);
+        prevBalance = val;
+        if (explicitOpeningBalance === null && val > 0) {
+          explicitOpeningBalance = val;
+        }
+      }
       continue;
     }
     if (
@@ -1047,6 +1263,7 @@ export function parsePlainTextStatement(
     const extractedReference = extractChannelReference(narration);
     const paymentChannel = detectPaymentChannel(narration, detectedBank);
     const isReversal = debit > 0 && hasReversalKeyword(narration);
+    const isBankCharge = debit > 0 && !isReversal && isBankChargeNarration(narration);
 
     lines.push({
       id: `${options.statementUploadId}_ln_${String(lines.length + 1).padStart(4, '0')}`,
@@ -1064,9 +1281,10 @@ export function parsePlainTextStatement(
       runningBalance,
       extractedSessionId,
       extractedReference,
+      isBankCharge,
       isReversal,
       reversalOfLineId: null,
-      claimStatus: isReversal ? 'REVERSED' : credit > 0 ? 'UNCLAIMED' : 'IGNORED',
+      claimStatus: isReversal ? 'REVERSED' : isBankCharge ? 'BANK_CHARGE' : 'UNCLAIMED',
       claimedByReceiptId: null,
     });
   }
@@ -1081,6 +1299,7 @@ export function parsePlainTextStatement(
     periodEnd,
     fileHash: computeFileHash(options.rawFingerprintSource ?? plainText.slice(0, 2000) + lines.length),
     lines,
+    mathCheck: verifyStatementRunningBalance(lines, explicitOpeningBalance),
   };
 }
 
@@ -1088,10 +1307,21 @@ export interface ParsedTellerClientRow {
   customerName: string;
   paidByName: string;
   paymentChannel: PaymentChannel;
+  direction: TransactionDirection;
+  officerName?: string;
+  category?: string;
   expectedAmount: number;
   transactionDate: string;
   nipSessionId: string;
   referenceCode: string;
+}
+
+function normalizeDirectionLabel(raw: string): TransactionDirection {
+  const upper = raw.trim().toUpperCase();
+  if (/\b(WITHDRAW|WITHDRAWAL|DISBURS|OUTFLOW|PAYOUT|DEBIT|DR|EXPENSE|SALARY|TRANSFER\s+OUT)\b/.test(upper)) {
+    return 'WITHDRAWAL';
+  }
+  return 'DEPOSIT';
 }
 
 function normalizeChannelLabel(raw: string): PaymentChannel {
@@ -1120,7 +1350,7 @@ function normalizeChannelLabel(raw: string): PaymentChannel {
 
 /**
  * Parses a bulk Teller client transaction log (from CSV or Excel sheet) so companies can upload
- * an entire month's Teller client payments across Bank App, Fintech, Cash Deposit, and POS Terminal.
+ * an entire month's Teller client payments & withdrawals across Bank App, Fintech, Cash Deposit, and POS Terminal.
  */
 export function parseTellerClientRows(rows: string[][]): ParsedTellerClientRow[] {
   if (!rows || rows.length === 0) return [];
@@ -1130,6 +1360,9 @@ export function parseTellerClientRows(rows: string[][]): ParsedTellerClientRow[]
   let colCustomer = 1;
   let colPaidBy = -1;
   let colChannel = -1;
+  let colDirection = -1;
+  let colOfficer = -1;
+  let colCategory = -1;
   let colAmount = 2;
   let colSession = -1;
   let colRef = -1;
@@ -1137,22 +1370,39 @@ export function parseTellerClientRows(rows: string[][]): ParsedTellerClientRow[]
   for (let i = 0; i < Math.min(rows.length, 10); i++) {
     const lower = rows[i].map((c) => String(c ?? '').toLowerCase().trim());
     const hasCustomer = lower.some(
-      (c) => c.includes('customer') || c.includes('client') || c.includes('name') || c.includes('depositor')
+      (c) =>
+        c.includes('customer') ||
+        c.includes('client') ||
+        c.includes('name') ||
+        c.includes('depositor') ||
+        c.includes('beneficiary')
     );
     const hasAmount = lower.some((c) => c.includes('amount') || c.includes('ngn') || c.includes('value'));
     if (hasCustomer && hasAmount) {
       headerIdx = i;
       colDate = lower.findIndex((c) => c.includes('date'));
       colCustomer = lower.findIndex(
-        (c) => c.includes('customer') || c.includes('client') || c === 'name'
+        (c) =>
+          c.includes('customer') ||
+          c.includes('client') ||
+          c.includes('beneficiary') ||
+          c === 'name'
       );
       if (colCustomer === -1) colCustomer = lower.findIndex((c) => c.includes('name'));
       colPaidBy = lower.findIndex(
         (c) => c.includes('paid') || c.includes('sender') || c.includes('depositor') || c.includes('agent')
       );
       colChannel = lower.findIndex(
-        (c) => c.includes('channel') || c.includes('method') || c.includes('mode') || c.includes('type')
+        (c) => c.includes('channel') || c.includes('method') || c.includes('mode')
       );
+      if (colChannel === -1) {
+        colChannel = lower.findIndex((c) => c === 'type');
+      }
+      colDirection = lower.findIndex(
+        (c) => c.includes('direction') || c.includes('flow') || c.includes('dr/cr') || c.includes('in/out')
+      );
+      colOfficer = lower.findIndex((c) => c.includes('officer') || c.includes('teller') || c.includes('logged'));
+      colCategory = lower.findIndex((c) => c.includes('category') || c.includes('purpose'));
       colAmount = lower.findIndex((c) => c.includes('amount') || c.includes('ngn') || c.includes('value'));
       colSession = lower.findIndex((c) => c.includes('session') || c.includes('nip'));
       colRef = lower.findIndex(
@@ -1178,17 +1428,26 @@ export function parseTellerClientRows(rows: string[][]): ParsedTellerClientRow[]
     const transactionDate = normalizeDate(rawDate).date || todayIso;
     const paidByName = colPaidBy >= 0 ? String(row[colPaidBy] ?? '').trim() : '';
     const rawChannel = colChannel >= 0 ? String(row[colChannel] ?? '').trim() : '';
+    const rawDirection = colDirection >= 0 ? String(row[colDirection] ?? '').trim() : '';
+    const rawOfficer = colOfficer >= 0 ? String(row[colOfficer] ?? '').trim() : '';
+    const rawCategory = colCategory >= 0 ? String(row[colCategory] ?? '').trim() : '';
     const rawSession = colSession >= 0 ? String(row[colSession] ?? '').trim() : '';
     const rawRef = colRef >= 0 ? String(row[colRef] ?? '').trim() : '';
 
     const paymentChannel = rawChannel
       ? normalizeChannelLabel(rawChannel)
       : detectPaymentChannel(`${paidByName} ${rawRef} ${rawSession}`);
+    const direction: TransactionDirection = rawDirection
+      ? normalizeDirectionLabel(rawDirection)
+      : 'DEPOSIT';
 
     parsed.push({
       customerName,
       paidByName,
       paymentChannel,
+      direction,
+      ...(rawOfficer ? { officerName: rawOfficer } : {}),
+      ...(rawCategory ? { category: rawCategory.toUpperCase() } : {}),
       expectedAmount,
       transactionDate,
       nipSessionId: rawSession.replace(/\s+/g, ''),
